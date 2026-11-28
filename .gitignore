@@ -1,0 +1,19 @@
+# build output
+/build/
+/output/
+
+# the built app (produced by build.bat at the project root)
+/TetraCustomizer.exe
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+
+# Dear ImGui is fetched by build.bat
+/third_party/imgui/
+
+# misc / scratch
+*.s19
+.work/
