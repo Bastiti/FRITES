@@ -44,15 +44,21 @@ The one thing it needs at runtime is **ffmpeg**, either on your `PATH` or as an
 
 1. **Full flash read / report (.s19)** — point it at a complete flash read from
    the radio (CPS/Depot) or any full `.s19` dump. It must contain all partitions.
-2. **Load ring tones from dump** — lists the six ring tone slots and sizes.
-3. **Replace…** on a slot — pick any audio file (mp3/wav/ogg/…). It is converted
+2. **Load tones from dump** — lists every tone in the ring tone partition
+   (`0x06000000`) and the system tone partition (`0x05000000`: PowerUp, call-out
+   alerts, DTMF, beeps …), about 65 on recent radios, on tabbed pages. Each tone
+   has **Play** buttons for version A (`Name.wav`) and version B (`Name-1.wav`)
+   and a filter box to find it by name.
+3. **Replace…** on a tone — pick any audio file (mp3/wav/ogg/…). It is converted
    to the radio's 8 kHz / mono / 16-bit PCM WAV with the correct chunk layout
    (`data` immediately after `fmt `, which the radio requires).
-4. **Replace both normal + loud (-1) versions** (on by default) — the radio
-   often plays the `-1` variant, so both are kept in sync.
-5. **Build ringtones.s19** — writes to the **Output .s19** path (default:
-   the app's `output\` folder; use **Save as…** to put it anywhere).
-6. Flash it, then select that ring tone on the radio.
+4. **Replace both version A and B (-1)** (on by default) — `-1` is an alternate
+   version (not a louder one) that the radio may play, so both get your audio.
+5. **Build .s19** — writes every changed partition into one `.s19` at the
+   **Output .s19** path (default: the app's `output\` folder; **Save as…** to
+   put it anywhere).
+6. Flash it. System tones are short in stock form; long replacements are
+   untested on a radio.
 
 ## How it works
 

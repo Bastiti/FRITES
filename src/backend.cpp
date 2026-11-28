@@ -10,13 +10,18 @@
 #include <cstring>
 #include <cstdint>
 #include <regex>
+#include <algorithm>
 #include <filesystem>
 
 namespace fs = std::filesystem;
 
 // The ring tone partition always lives here (Media-ID 0x90, MPAR magic 0CF63290).
 static const uint32_t RING_BASE = 0x06000000u;
-static const uint32_t RING_LIMIT = 0x08000000u; // next partition base
+static const unsigned char RING_MEDIA = 0x90;
+// The system tone partition (PowerUp, alerts, DTMF ...) lives just before it
+// (Media-ID 0x80). Same MPAR + tar layout.
+static const uint32_t SYS_BASE = 0x05000000u;
+static const unsigned char SYS_MEDIA = 0x80;
 // Exact S0 header the stock tool emits ("^s=Flash Report^o=0").
 static const char *S0_LINE =
     "S0145E733d466c617368205265706f72745e6f3d3019";
@@ -333,14 +338,24 @@ std::vector<unsigned char> Backend::readRegion(const std::string &dumpS19,
     return buf;
 }
 
-std::vector<unsigned char> Backend::extractRingPartition(const std::string &dumpS19)
+std::vector<unsigned char> Backend::extractTonePartition(const std::string &dumpS19,
+                                                         unsigned int base,
+                                                         unsigned char media,
+                                                         bool required)
 {
     const unsigned int SPAN = 0x01000000u; // 16 MiB window
-    std::vector<unsigned char> buf = readRegion(dumpS19, RING_BASE, SPAN);
-    if (buf[0] != 0x90 || buf[1] != 0x32 || buf[2] != 0xf6 || buf[3] != 0x0c)
+    std::vector<unsigned char> buf = readRegion(dumpS19, base, SPAN);
+    // MPAR header: Media-ID, version byte, then the 0xF6 0x0C marker.
+    if (buf[0] != media || buf[2] != 0xf6 || buf[3] != 0x0c)
+    {
+        if (!required)
+            return {};
+        char where[64];
+        sprintf(where, "MPAR 0x%02X @ 0x%08X", media, base);
         throw std::runtime_error(
-            "no ring tone partition (MPAR 0x90 @ 0x06000000) in this file. "
+            std::string("no tone partition (") + where + ") in this file. "
             "It must be a FULL flash read / report, not a partial one.");
+    }
     uint32_t len = buf[4] | (buf[5] << 8) | (buf[6] << 16) | ((uint32_t)buf[7] << 24);
     if (len < 32 || len > SPAN)
         throw std::runtime_error("bad partition length");
@@ -388,80 +403,180 @@ RadioInfo Backend::readRadioInfo(const std::string &dumpS19)
     return info;
 }
 
-void Backend::writeRingS19(const std::vector<unsigned char> &part,
-                           const std::string &outS19)
+void Backend::writeS19(
+    const std::vector<std::pair<unsigned int, std::vector<unsigned char>>> &partsIn,
+    const std::string &outS19)
 {
+    auto parts = partsIn;
+    std::sort(parts.begin(), parts.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
     std::string s;
-    s.reserve(part.size() * 3);
+    size_t total = 0;
+    for (auto &p : parts)
+        total += p.second.size();
+    s.reserve(total * 3);
     s += S0_LINE;
     s += '\n';
     char hexd[3];
-    for (size_t off = 0; off < part.size(); off += 32)
+    for (auto &pt : parts)
     {
-        uint32_t addr = RING_BASE + (uint32_t)off;
-        unsigned char rec[37];
-        rec[0] = 0x25; // count = 4 addr + 32 data + 1 cksum
-        rec[1] = (addr >> 24) & 0xff;
-        rec[2] = (addr >> 16) & 0xff;
-        rec[3] = (addr >> 8) & 0xff;
-        rec[4] = addr & 0xff;
-        for (int k = 0; k < 32; ++k)
-            rec[5 + k] = (off + k < part.size()) ? part[off + k] : 0;
-        unsigned sum = 0;
-        for (int k = 0; k < 37; ++k)
-            sum += rec[k];
-        unsigned char cks = (unsigned char)(0xFF - (sum & 0xFF));
-        s += "S3";
-        // framing (count + address) uppercase, data payload lowercase,
-        // checksum uppercase - matching the stock tool exactly.
-        for (int k = 0; k < 5; ++k)
+        const std::vector<unsigned char> &part = pt.second;
+        for (size_t off = 0; off < part.size(); off += 32)
         {
-            sprintf(hexd, "%02X", rec[k]);
+            uint32_t addr = pt.first + (uint32_t)off;
+            unsigned char rec[37];
+            rec[0] = 0x25; // count = 4 addr + 32 data + 1 cksum
+            rec[1] = (addr >> 24) & 0xff;
+            rec[2] = (addr >> 16) & 0xff;
+            rec[3] = (addr >> 8) & 0xff;
+            rec[4] = addr & 0xff;
+            for (int k = 0; k < 32; ++k)
+                rec[5 + k] = (off + k < part.size()) ? part[off + k] : 0;
+            unsigned sum = 0;
+            for (int k = 0; k < 37; ++k)
+                sum += rec[k];
+            unsigned char cks = (unsigned char)(0xFF - (sum & 0xFF));
+            s += "S3";
+            // framing (count + address) uppercase, data payload lowercase,
+            // checksum uppercase - matching the stock tool exactly.
+            for (int k = 0; k < 5; ++k)
+            {
+                sprintf(hexd, "%02X", rec[k]);
+                s += hexd;
+            }
+            for (int k = 5; k < 37; ++k)
+            {
+                sprintf(hexd, "%02x", rec[k]);
+                s += hexd;
+            }
+            sprintf(hexd, "%02X", cks);
             s += hexd;
+            s += '\n';
         }
-        for (int k = 5; k < 37; ++k)
-        {
-            sprintf(hexd, "%02x", rec[k]);
-            s += hexd;
-        }
-        sprintf(hexd, "%02X", cks);
-        s += hexd;
-        s += '\n';
     }
     s += "S701FE\n";
     writeFile(outS19, reinterpret_cast<const unsigned char *>(s.data()), s.size());
 }
 
 // ------------------------------------------------------------------ public
-std::vector<RingSlot> Backend::listRingtones(const std::string &dumpS19)
+const std::vector<std::string> &toneGroups()
 {
-    std::vector<unsigned char> part = extractRingPartition(dumpS19);
-    std::vector<unsigned char> tar(part.begin() + 32, part.end());
-    auto entries = parseTar(tar);
-    if (log_)
-        log_("Read ring tone partition (" + std::to_string(entries.size()) +
-             " files).");
-    std::map<std::string, long> sizes;
-    for (auto &e : entries)
-        sizes[e.name] = (long)e.payload.size();
-    std::vector<RingSlot> slots;
-    for (int n = 1; n <= 6; ++n)
+    static const std::vector<std::string> g = {
+        "Ring tones", "Volume set", "Call-out alerts", "Emergency",
+        "PTT & air interface", "Calls", "DTMF keypad", "System & feedback"};
+    return g;
+}
+
+static bool startsWith(const std::string &s, const char *p)
+{
+    return s.rfind(p, 0) == 0;
+}
+
+static int groupOf(const std::string &n)
+{
+    if (startsWith(n, "RingTone")) return 0;
+    if (n == "DuplexVolumeSet" || n == "SimplexVolumeSet") return 1;
+    if (startsWith(n, "CallOut")) return 2;
+    if (startsWith(n, "Emergency")) return 3;
+    if (startsWith(n, "ClearToSend") || startsWith(n, "OverTheAir") ||
+        startsWith(n, "TalkPermit") || n == "PTTQueueing" ||
+        n == "BSIkeyNegotiation" || n == "ClearCallPeriodicAlert" ||
+        n == "CommunicationTones") return 4;
+    if (startsWith(n, "Phone") || n == "PrivateRingBack" || n == "DMOPrivateCall") return 5;
+    if (startsWith(n, "DTMF")) return 6;
+    return 7;
+}
+
+// Duration of a PCM WAV from its fmt byte rate and data chunk size.
+static double wavSeconds(const std::vector<unsigned char> &w)
+{
+    auto u32 = [&](size_t o) { return (uint32_t)w[o] | (w[o + 1] << 8) | (w[o + 2] << 16) | ((uint32_t)w[o + 3] << 24); };
+    uint32_t rate = 0;
+    for (size_t o = 12; o + 8 <= w.size();)
     {
-        std::string name = "RingTone" + std::to_string(n) + ".wav";
-        auto f = sizes.find(name);
-        slots.push_back({name, f != sizes.end() ? f->second : -1});
+        uint32_t len = u32(o + 4);
+        if (!memcmp(&w[o], "fmt ", 4) && o + 20 <= w.size())
+            rate = u32(o + 16);
+        else if (!memcmp(&w[o], "data", 4))
+            return rate ? (double)len / rate : 0;
+        o += 8 + len + (len & 1);
     }
-    return slots;
+    return 0;
+}
+
+std::vector<Tone> Backend::listTones(const std::string &dumpS19)
+{
+    std::map<std::string, std::vector<unsigned char>> files;
+    std::map<std::string, unsigned int> where;
+    struct Src { unsigned int base; unsigned char media; bool required; const char *what; };
+    const Src srcs[] = { { RING_BASE, RING_MEDIA, true, "ring tone" },
+                         { SYS_BASE, SYS_MEDIA, false, "system tone" } };
+    for (const Src &sp : srcs)
+    {
+        std::vector<unsigned char> part = extractTonePartition(dumpS19, sp.base, sp.media, sp.required);
+        if (part.size() <= 32)
+            continue;
+        std::vector<unsigned char> tar(part.begin() + 32, part.end());
+        auto entries = parseTar(tar);
+        if (log_)
+            log_(std::string("Read ") + sp.what + " partition (" +
+                 std::to_string(entries.size()) + " files).");
+        for (auto &e : entries)
+        {
+            if (e.name.size() < 5 || e.name.compare(e.name.size() - 4, 4, ".wav") != 0)
+                continue;
+            where[e.name] = sp.base;
+            files[e.name] = std::move(e.payload);
+        }
+    }
+
+    std::vector<Tone> tones;
+    for (auto &kv : files)
+    {
+        const std::string &f = kv.first;
+        std::string stem = f.substr(0, f.size() - 4);
+        if (stem.size() > 2 && stem.compare(stem.size() - 2, 2, "-1") == 0 &&
+            files.count(stem.substr(0, stem.size() - 2) + ".wav"))
+            continue; // version B, folded into its A entry below
+        Tone t;
+        t.name = stem;
+        t.fileA = f;
+        t.sizeA = (long)kv.second.size();
+        t.secA = wavSeconds(kv.second);
+        t.base = where[f];
+        t.group = groupOf(stem);
+        auto b = files.find(stem + "-1.wav");
+        if (b != files.end())
+        {
+            t.fileB = b->first;
+            t.sizeB = (long)b->second.size();
+            t.secB = wavSeconds(b->second);
+            t.same = b->second == kv.second;
+        }
+        tones.push_back(t);
+    }
+    // By page, then by name.
+    std::sort(tones.begin(), tones.end(), [](const Tone &a, const Tone &b) {
+        if (a.group != b.group) return a.group < b.group;
+        return a.name < b.name;
+    });
+
+    std::lock_guard<std::mutex> lk(cacheMu_);
+    cache_ = std::move(files);
+    return tones;
+}
+
+std::vector<unsigned char> Backend::toneWav(const std::string &file)
+{
+    std::lock_guard<std::mutex> lk(cacheMu_);
+    auto it = cache_.find(file);
+    return it == cache_.end() ? std::vector<unsigned char>() : it->second;
 }
 
 std::string Backend::ringBuild(const std::string &dumpS19,
                                const std::map<std::string, std::string> &replacements,
                                const std::string &outS19)
 {
-    std::vector<unsigned char> part = extractRingPartition(dumpS19);
-    std::vector<unsigned char> header(part.begin(), part.begin() + 32);
-    std::vector<unsigned char> tar(part.begin() + 32, part.end());
-
     std::map<std::string, std::vector<unsigned char>> newData;
     int k = 0;
     for (auto &kv : replacements)
@@ -473,17 +588,62 @@ std::string Backend::ringBuild(const std::string &dumpS19,
         newData[kv.first] = readFile(wav);
     }
 
-    std::vector<unsigned char> newTar = rebuildTar(tar, newData, tar.size());
+    // Each replacement belongs to whichever tone partition holds that file. Only
+    // partitions that actually change are written to the output.
+    struct Src { unsigned int base; unsigned char media; bool required; };
+    const Src srcs[] = { { RING_BASE, RING_MEDIA, true }, { SYS_BASE, SYS_MEDIA, false } };
+    std::vector<std::pair<unsigned int, std::vector<unsigned char>>> out;
+    std::map<std::string, bool> placed;
 
-    // new partition = header (length field updated) + new tar
-    std::vector<unsigned char> newPart = header;
-    uint32_t plen = (uint32_t)(newTar.size() + 32);
-    newPart[4] = plen & 0xff;
-    newPart[5] = (plen >> 8) & 0xff;
-    newPart[6] = (plen >> 16) & 0xff;
-    newPart[7] = (plen >> 24) & 0xff;
-    newPart.insert(newPart.end(), newTar.begin(), newTar.end());
+    for (const Src &sp : srcs)
+    {
+        std::vector<unsigned char> part = extractTonePartition(dumpS19, sp.base, sp.media, sp.required);
+        if (part.size() <= 32)
+            continue;
+        std::vector<unsigned char> header(part.begin(), part.begin() + 32);
+        std::vector<unsigned char> tar(part.begin() + 32, part.end());
 
-    writeRingS19(newPart, outS19);
+        std::map<std::string, std::vector<unsigned char>> mine;
+        for (auto &e : parseTar(tar))
+        {
+            auto it = newData.find(e.name);
+            if (it != newData.end())
+            {
+                mine[e.name] = it->second;
+                placed[e.name] = true;
+            }
+        }
+        if (mine.empty())
+            continue;
+
+        std::vector<unsigned char> newTar = rebuildTar(tar, mine, tar.size());
+
+        // new partition = header (length field updated) + new tar
+        std::vector<unsigned char> newPart = header;
+        uint32_t plen = (uint32_t)(newTar.size() + 32);
+        newPart[4] = plen & 0xff;
+        newPart[5] = (plen >> 8) & 0xff;
+        newPart[6] = (plen >> 16) & 0xff;
+        newPart[7] = (plen >> 24) & 0xff;
+        newPart.insert(newPart.end(), newTar.begin(), newTar.end());
+        out.push_back({ sp.base, std::move(newPart) });
+    }
+
+    for (auto &kv : newData)
+    {
+        if (placed.count(kv.first))
+            continue;
+        // A missing "-1" alternate version is not an error (not every radio has one).
+        const std::string &n = kv.first;
+        bool alt = n.size() > 6 && n.compare(n.size() - 6, 6, "-1.wav") == 0;
+        if (!alt)
+            throw std::runtime_error(n + " was not found in this flash report");
+        if (log_)
+            log_("note: " + n + " not present in this report, skipped");
+    }
+    if (out.empty())
+        throw std::runtime_error("nothing to write: none of the chosen tones exist in this report");
+
+    writeS19(out, outS19);
     return outS19;
 }

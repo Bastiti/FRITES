@@ -4,6 +4,7 @@
 #include <commdlg.h>
 #include <d3d11.h>
 #include <tchar.h>
+#include <mmsystem.h>
 
 #include "imgui.h"
 #include "imgui_impl_win32.h"
@@ -41,11 +42,14 @@ struct App {
     char        dumpPath[1024] = "";
     char        outPath[1024] = "";
 
-    std::vector<RingSlot>        slots;
-    std::map<std::string, std::string> picks;   // slotName -> audio file
+    std::mutex  dataMu;                          // guards tones / radio
+    std::vector<Tone>            tones;
+    std::map<std::string, std::string> picks;   // tone name -> audio file
     RadioInfo   radio;                           // model / release / firmware
-    bool        variants = true;                 // also replace -1 loud variant
+    bool        variants = true;                 // also replace version B (-1)
     bool        loaded = false;
+    char        filter[64] = "";
+    std::string playing;                         // file currently playing
 
     std::atomic<bool> busy{ false };
     std::mutex  logMu;
@@ -108,6 +112,116 @@ static std::string defaultOut() {
     return (fs::path(exeDir()) / "output" / "ringtones.s19").string();
 }
 
+// ------------------------------------------------------------- playback
+// PlaySound(SND_MEMORY|SND_ASYNC) reads the buffer while it plays, so it must
+// outlive the call: keep it here until the next play/stop.
+static std::vector<unsigned char> g_playBuf;
+static ULONGLONG g_playEnd = 0;   // tick when the current sound ends
+
+static void stopSound() {
+    PlaySoundA(nullptr, nullptr, 0);
+    g_playBuf.clear();
+    g_app.playing.clear();
+}
+static void playStock(const std::string& file, double secs) {
+    stopSound();
+    g_playBuf = g_app.backend->toneWav(file);
+    if (g_playBuf.empty()) return;
+    if (PlaySoundA(reinterpret_cast<LPCSTR>(g_playBuf.data()), nullptr,
+                   SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) {
+        g_app.playing = file;
+        g_playEnd = GetTickCount64() + (ULONGLONG)(secs * 1000.0) + 150;
+    }
+}
+
+// A play/stop button for one stock file, with its length next to it.
+static void playButton(const std::string& file, double secs) {
+    ImGui::PushID(file.c_str());
+    bool on = g_app.playing == file;
+    if (ImGui::Button(on ? "Stop" : "Play", ImVec2(50, 0))) {
+        if (on) stopSound(); else playStock(file, secs);
+    }
+    ImGui::PopID();
+    ImGui::SameLine();
+    ImGui::TextDisabled("%.2f s", secs);
+}
+
+static bool matchesFilter(const std::string& name) {
+    if (!g_app.filter[0]) return true;
+    std::string a = name, b = g_app.filter;
+    for (auto& c : a) c = (char)tolower((unsigned char)c);
+    for (auto& c : b) c = (char)tolower((unsigned char)c);
+    return a.find(b) != std::string::npos;
+}
+
+// One page of tones as a table: name, version A, version B, replacement.
+static void drawTonePage(HWND hwnd, int group, bool busy) {
+    if (!ImGui::BeginTable("tones", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                       ImGuiTableFlags_ScrollY))
+        return;
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn("Tone", ImGuiTableColumnFlags_WidthFixed, 190);
+    ImGui::TableSetupColumn("Version A", ImGuiTableColumnFlags_WidthFixed, 130);
+    ImGui::TableSetupColumn("Version B (-1)", ImGuiTableColumnFlags_WidthFixed, 130);
+    ImGui::TableSetupColumn("Replacement", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 140);
+    ImGui::TableHeadersRow();
+
+    for (auto& t : g_app.tones) {
+        if (group >= 0 && t.group != group) continue;
+        if (!matchesFilter(t.name)) continue;
+        ImGui::PushID(t.name.c_str());
+        ImGui::TableNextRow();
+
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextUnformatted(t.name.c_str());
+        if (t.base == 0x05000000u) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("sys");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("System tone partition (0x05000000)");
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        playButton(t.fileA, t.secA);
+
+        ImGui::TableSetColumnIndex(2);
+        if (t.fileB.empty()) ImGui::TextDisabled("none");
+        else {
+            playButton(t.fileB, t.secB);
+            if (t.same) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("=A");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Identical to version A");
+            }
+        }
+
+        ImGui::TableSetColumnIndex(3);
+        auto it = g_app.picks.find(t.name);
+        if (it != g_app.picks.end())
+            ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1.0f), "%s",
+                               fs::path(it->second).filename().string().c_str());
+        else
+            ImGui::TextDisabled("(unchanged)");
+
+        ImGui::TableSetColumnIndex(4);
+        ImGui::BeginDisabled(busy);
+        if (ImGui::Button("Replace...", ImVec2(80, 0))) {
+            std::string p = openFileDialog(hwnd,
+                "Audio\0*.mp3;*.wav;*.ogg;*.m4a;*.flac;*.aac;*.opus\0All files\0*.*\0");
+            if (!p.empty()) g_app.picks[t.name] = p;
+        }
+        if (it != g_app.picks.end()) {
+            ImGui::SameLine();
+            if (ImGui::Button("X", ImVec2(30, 0))) g_app.picks.erase(t.name);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keep the stock tone");
+        }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+    }
+    ImGui::EndTable();
+}
+
 // ------------------------------------------------------------- UI
 static void DrawUI(HWND hwnd) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -142,32 +256,43 @@ static void DrawUI(HWND hwnd) {
 
     ImGui::Spacing();
     ImGui::BeginDisabled(busy);
-    if (ImGui::Button("Load ring tones from dump", ImVec2(220, 0))) {
+    if (ImGui::Button("Load tones from dump", ImVec2(220, 0))) {
         std::string dump = g_app.dumpPath;
+        stopSound();
         runAsync([dump]() {
             std::string miss;
             if (!g_app.backend->ffmpegOk(miss)) { g_app.log("ERROR: missing " + miss); return; }
             g_app.log("Reading flash report...");
             RadioInfo info = g_app.backend->readRadioInfo(dump);
-            auto s = g_app.backend->listRingtones(dump);
-            g_app.radio = info;
-            g_app.slots = s;
-            g_app.loaded = true;
+            auto t = g_app.backend->listTones(dump);
+            {
+                std::lock_guard<std::mutex> lk(g_app.dataMu);
+                g_app.radio = info;
+                g_app.tones = t;
+                g_app.picks.clear();
+                g_app.lastOutput.clear();
+                g_app.loaded = true;
+            }
             if (!info.model.empty())
                 g_app.log("Radio: " + info.model);
             if (!info.firmware.empty() || !info.release.empty())
                 g_app.log("Firmware: " + info.firmware +
                           (info.release.empty() ? "" : "  (" + info.release + ")"));
-            g_app.log("Loaded " + std::to_string(s.size()) + " ring tone slots.");
+            g_app.log("Loaded " + std::to_string(t.size()) + " tones.");
         });
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::Checkbox("Replace both normal + loud (-1) versions", &g_app.variants);
+    ImGui::Checkbox("Replace both version A and B (-1)", &g_app.variants);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Most tones exist twice: Name.wav and an alternate Name-1.wav.\n"
+                          "The radio may play either, so by default both get your audio.");
 
     ImGui::Spacing();
 
-    // --- ring tone slots ---
+    if (GetTickCount64() > g_playEnd && !g_app.playing.empty()) g_app.playing.clear();
+
+    std::unique_lock<std::mutex> dataLock(g_app.dataMu);
     if (g_app.loaded) {
         if (!g_app.radio.model.empty() || !g_app.radio.firmware.empty()) {
             ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.55f, 1.0f), "Radio:  %s",
@@ -181,40 +306,50 @@ static void DrawUI(HWND hwnd) {
             }
             ImGui::Spacing();
         }
-        if (ImGui::BeginTable("slots", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders)) {
-            ImGui::TableSetupColumn("Slot", ImGuiTableColumnFlags_WidthFixed, 110);
-            ImGui::TableSetupColumn("Current", ImGuiTableColumnFlags_WidthFixed, 90);
-            ImGui::TableSetupColumn("Replacement", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 110);
-            ImGui::TableHeadersRow();
+        // --- filter + one page (tab) per tone group ---
+        ImGui::Text("Filter:");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(240);
+        ImGui::InputTextWithHint("##filter", "name, e.g. DTMF or Alert",
+                                 g_app.filter, sizeof(g_app.filter));
+        ImGui::SameLine();
+        ImGui::TextDisabled("  %d tones, %d to replace",
+                            (int)g_app.tones.size(), (int)g_app.picks.size());
 
-            for (auto& slot : g_app.slots) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::TextUnformatted(slot.name.c_str());
-                ImGui::TableSetColumnIndex(1);
-                if (slot.size >= 0) ImGui::Text("%.1f KB", slot.size / 1024.0);
-                else ImGui::TextDisabled("absent");
-                ImGui::TableSetColumnIndex(2);
-                auto it = g_app.picks.find(slot.name);
-                if (it != g_app.picks.end())
-                    ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1.0f), "%s",
-                                       fs::path(it->second).filename().string().c_str());
-                else
-                    ImGui::TextDisabled("(unchanged)");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::PushID(slot.name.c_str());
-                ImGui::BeginDisabled(busy);
-                if (ImGui::Button("Replace...", ImVec2(100, 0))) {
-                    std::string p = openFileDialog(hwnd,
-                        "Audio\0*.mp3;*.wav;*.ogg;*.m4a;*.flac;*.aac;*.opus\0All files\0*.*\0");
-                    if (!p.empty()) g_app.picks[slot.name] = p;
+        // Leave room below for the output row, build button and log.
+        float footer = ImGui::GetFrameHeightWithSpacing() * 2 + 32 + 190;
+        ImGui::BeginChild("pages", ImVec2(0, -footer), false);
+        if (ImGui::BeginTabBar("groups")) {
+            const auto& groups = toneGroups();
+            for (int g = 0; g < (int)groups.size(); ++g) {
+                int n = 0, picked = 0;
+                for (auto& t : g_app.tones)
+                    if (t.group == g && matchesFilter(t.name)) {
+                        ++n;
+                        if (g_app.picks.count(t.name)) ++picked;
+                    }
+                if (n == 0) continue;
+                std::string label = groups[g] + " (" + std::to_string(n) + ")";
+                if (picked) label += " *";
+                label += "###g" + std::to_string(g);
+                if (ImGui::BeginTabItem(label.c_str())) {
+                    if (g == 0)
+                        ImGui::TextDisabled("The ring tones you pick in the radio's menu.");
+                    else if (g == 1)
+                        ImGui::TextDisabled("Feedback beeps when you change the volume.");
+                    else if (g == 7)
+                        ImGui::TextDisabled("Includes PowerUp, the power-on beep (stock ~0.1 s). "
+                                            "System tones are short: long clips are untested.");
+                    else
+                        ImGui::TextDisabled("System tones (0x05000000). Keep replacements short, "
+                                            "like the stock ones.");
+                    drawTonePage(hwnd, g, busy);
+                    ImGui::EndTabItem();
                 }
-                ImGui::EndDisabled();
-                ImGui::PopID();
             }
-            ImGui::EndTable();
+            ImGui::EndTabBar();
         }
+        ImGui::EndChild();
 
         // Output path (editable; default is <dump folder>\output\ringtones.s19)
         if (g_app.outPath[0] == '\0') {
@@ -234,22 +369,17 @@ static void DrawUI(HWND hwnd) {
 
         ImGui::Spacing();
         ImGui::BeginDisabled(busy || g_app.picks.empty());
-        if (ImGui::Button("Build ringtones.s19", ImVec2(200, 32))) {
+        if (ImGui::Button("Build .s19", ImVec2(200, 32))) {
             std::string dump = g_app.dumpPath;
             std::string outp = g_app.outPath;
-            bool variants = g_app.variants;
-            auto picks = g_app.picks;
-            runAsync([dump, outp, variants, picks]() {
-                std::map<std::string, std::string> rep;
-                for (auto& kv : picks) {
-                    rep[kv.first] = kv.second;
-                    if (variants) {
-                        std::string v = kv.first;
-                        auto dot = v.rfind(".wav");
-                        if (dot != std::string::npos) v = v.substr(0, dot) + "-1.wav";
-                        rep[v] = kv.second;
-                    }
-                }
+            std::map<std::string, std::string> rep;   // file -> audio
+            for (auto& t : g_app.tones) {
+                auto it = g_app.picks.find(t.name);
+                if (it == g_app.picks.end()) continue;
+                rep[t.fileA] = it->second;
+                if (g_app.variants && !t.fileB.empty()) rep[t.fileB] = it->second;
+            }
+            runAsync([dump, outp, rep]() {
                 std::string out = outp.empty() ? defaultOut() : outp;
                 std::error_code ec;
                 fs::create_directories(fs::path(out).parent_path(), ec);
@@ -263,9 +393,10 @@ static void DrawUI(HWND hwnd) {
         if (!g_app.lastOutput.empty()) {
             ImGui::SameLine();
             ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1.0f),
-                               "Saved. Flash it, then pick that ring tone on the radio.");
+                               "Saved. Flash it to the radio.");
         }
     }
+    dataLock.unlock();
 
     if (busy) { ImGui::SameLine(); ImGui::Text("  working..."); }
 
@@ -302,7 +433,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                        nullptr, nullptr, nullptr, nullptr, L"TetraCustomizer", nullptr };
     RegisterClassExW(&wc);
     HWND hwnd = CreateWindowW(wc.lpszClassName, L"FRITES - TETRA Ringtone Flasher",
-                              WS_OVERLAPPEDWINDOW, 100, 100, 880, 640,
+                              WS_OVERLAPPEDWINDOW, 100, 100, 1040, 800,
                               nullptr, nullptr, wc.hInstance, nullptr);
 
     if (!CreateDeviceD3D(hwnd)) {
@@ -348,6 +479,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         g_pSwapChain->Present(1, 0);
     }
 
+    stopSound();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();

@@ -28,7 +28,7 @@ target_include_directories(TetraCustomizer PRIVATE
   ${IMGUI} ${IMGUI}/backends src)
 
 target_link_libraries(TetraCustomizer PRIVATE
-  d3d11 dxgi d3dcompiler comdlg32)
+  d3d11 dxgi d3dcompiler comdlg32 winmm)
 
 if(MSVC)
   target_compile_options(TetraCustomizer PRIVATE /utf-8 /W3 /EHsc)
