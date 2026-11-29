@@ -31,6 +31,14 @@ struct RadioInfo {
     std::string firmware;  // e.g. "R35.000.9494"
 };
 
+// The radio's UI font (resource pack at 0x2B000000).
+struct FontInfo {
+    bool        present = false;
+    std::string family;   // e.g. "MSI FL Tetra Latin"
+    std::string style;    // e.g. "Regular"
+    long        size = 0; // TTF bytes
+};
+
 class Backend {
 public:
     using Logger = std::function<void(const std::string&)>;
@@ -54,18 +62,36 @@ public:
     // The stock WAV bytes of a file read by the last listTones() (empty if none).
     std::vector<unsigned char> toneWav(const std::string& file);
 
-    // Build an output .s19 replacing the given {slotName -> audioPath}. The
-    // file holds every tone partition that was changed (ring tones at
-    // 0x06000000 and/or system tones such as PowerUp at 0x05000000).
+    // Read the UI font from the font pack (and cache it for exportFont()).
+    FontInfo readFont(const std::string& dumpS19);
+    // Save the stock font read by the last readFont() as a .ttf.
+    void exportFont(const std::string& ttfPath);
+    // The stock font bytes read by the last readFont() (empty if none).
+    std::vector<unsigned char> stockFont();
+    // Check that a file is a TrueType font the pack can hold; returns its
+    // family name, or throws with the reason.
+    std::string checkFont(const std::string& ttfPath, FontInfo* info = nullptr);
+
+    // Build an output .s19 replacing the given {fileName -> audioPath}, and the
+    // UI font if `fontPath` is set. The file holds every partition that was
+    // changed (ring tones 0x06000000, system tones 0x05000000, font 0x2B000000).
     std::string ringBuild(const std::string& dumpS19,
                           const std::map<std::string, std::string>& replacements,
-                          const std::string& outS19);
+                          const std::string& outS19,
+                          const std::string& fontPath = "");
 
 private:
     Logger log_;
     std::string appDir_;
     std::mutex cacheMu_;
     std::map<std::string, std::vector<unsigned char>> cache_;  // file -> wav
+    std::vector<unsigned char> stockFont_;
+
+    // The font pack partition (MPAR + B73 header + TTF), or empty if absent.
+    std::vector<unsigned char> readFontPack(const std::string& dumpS19);
+    // The same pack with its TTF replaced and lengths + checksum redone.
+    std::vector<unsigned char> rebuildFontPack(const std::vector<unsigned char>& pack,
+                                               const std::vector<unsigned char>& ttf);
 
     std::string runFfmpeg(const std::vector<std::string>& argv);
     void   toRadioWav(const std::string& src, const std::string& dst);

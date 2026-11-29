@@ -17,6 +17,7 @@
 #include <thread>
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 
 #include "backend.hpp"
 
@@ -50,6 +51,13 @@ struct App {
     bool        loaded = false;
     char        filter[64] = "";
     std::string playing;                         // file currently playing
+
+    FontInfo    font;                            // stock UI font of the radio
+    std::string fontPick;                        // replacement .ttf (empty = keep)
+    FontInfo    fontPickInfo;
+    // Fonts to load into ImGui for preview (key -> TTF bytes); drained on the
+    // UI thread before each frame.
+    std::vector<std::pair<std::string, std::vector<unsigned char>>> fontQueue;
 
     std::atomic<bool> busy{ false };
     std::mutex  logMu;
@@ -222,6 +230,114 @@ static void drawTonePage(HWND hwnd, int group, bool busy) {
     ImGui::EndTable();
 }
 
+// ------------------------------------------------------------- font page
+static std::map<std::string, ImFont*> g_previewFonts;   // key -> loaded font
+
+// Load queued fonts into the atlas. Must run outside NewFrame()/Render().
+static void loadQueuedFonts() {
+    std::vector<std::pair<std::string, std::vector<unsigned char>>> q;
+    {
+        std::lock_guard<std::mutex> lk(g_app.dataMu);
+        q.swap(g_app.fontQueue);
+    }
+    for (auto& kv : q) {
+        if (kv.second.empty()) continue;
+        void* mem = IM_ALLOC(kv.second.size());          // the atlas takes ownership
+        memcpy(mem, kv.second.data(), kv.second.size());
+        ImFontConfig cfg;
+        snprintf(cfg.Name, sizeof(cfg.Name), "%s", kv.first.c_str());
+        ImFont* f = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(mem, (int)kv.second.size(),
+                                                              24.0f, &cfg);
+        g_previewFonts[kv.first] = f;
+    }
+}
+
+static void fontSample(const std::string& key) {
+    auto it = g_previewFonts.find(key);
+    if (it == g_previewFonts.end() || !it->second) {
+        ImGui::TextDisabled("(preview loading...)");
+        return;
+    }
+    ImGui::BeginChild(("prev" + key).c_str(), ImVec2(0, 118), true);
+    ImGui::PushFont(it->second, 24.0f);
+    ImGui::TextUnformatted("ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789");
+    ImGui::TextUnformatted("abcdefghijklmnopqrstuvwxyz  .,:;!?()-+/");
+    ImGui::TextUnformatted(u8"Éé Èè Àà Çç Ëë Üü Öö ß €   Group 1  12:45");
+    ImGui::PopFont();
+    ImGui::EndChild();
+}
+
+static void drawFontPage(HWND hwnd, bool busy) {
+    if (!g_app.font.present) {
+        ImGui::TextDisabled("This flash report has no font pack at 0x2B000000.");
+        return;
+    }
+    ImGui::TextWrapped("The radio draws its whole interface with this one TrueType font "
+                       "(resource pack 0x2B000000, unsigned).");
+    ImGui::Spacing();
+    ImGui::Text("Stock font:  %s %s", g_app.font.family.c_str(), g_app.font.style.c_str());
+    ImGui::SameLine();
+    ImGui::TextDisabled("  %.1f KB", g_app.font.size / 1024.0);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button("Export .ttf...")) {
+        std::string p = saveFileDialog(hwnd, "TrueType font (.ttf)\0*.ttf\0", "radio_font.ttf");
+        if (!p.empty()) {
+            try { g_app.backend->exportFont(p); g_app.log("Exported stock font -> " + p); }
+            catch (std::exception& e) { g_app.log(std::string("ERROR: ") + e.what()); }
+        }
+    }
+    ImGui::EndDisabled();
+    fontSample("stock");
+
+    ImGui::Spacing();
+    ImGui::Text("Replacement:");
+    ImGui::SameLine();
+    if (g_app.fontPick.empty()) ImGui::TextDisabled("(unchanged)");
+    else ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1.0f), "%s  -  %s %s  (%.1f KB)",
+                            fs::path(g_app.fontPick).filename().string().c_str(),
+                            g_app.fontPickInfo.family.c_str(), g_app.fontPickInfo.style.c_str(),
+                            g_app.fontPickInfo.size / 1024.0);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button("Choose .ttf...")) {
+        std::string p = openFileDialog(hwnd, "TrueType font (.ttf)\0*.ttf\0All files\0*.*\0");
+        if (!p.empty()) {
+            try {
+                FontInfo fi;
+                g_app.backend->checkFont(p, &fi);
+                std::ifstream f(p, std::ios::binary);
+                std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(f)),
+                                                 std::istreambuf_iterator<char>());
+                g_app.fontPick = p;
+                g_app.fontPickInfo = fi;
+                g_app.fontQueue.push_back({ "pick:" + p, bytes });   // dataMu is held
+                g_app.log("Font picked: " + fi.family + " " + fi.style);
+            } catch (std::exception& e) {
+                g_app.log(std::string("ERROR: font rejected: ") + e.what());
+            }
+        }
+    }
+    if (!g_app.fontPick.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("X")) g_app.fontPick.clear();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keep the stock font");
+    }
+    ImGui::EndDisabled();
+    if (!g_app.fontPick.empty()) {
+        fontSample("pick:" + g_app.fontPick);
+        if (g_app.fontPickInfo.size > 2 * g_app.font.size)
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                "This font is %.0fx the size of the stock one. Much larger fonts are untested.",
+                (double)g_app.fontPickInfo.size / g_app.font.size);
+    }
+    ImGui::Spacing();
+    ImGui::TextDisabled("Untested on a radio: pick a font that covers the characters you use "
+                        "(accents, symbols), with similar proportions - text that is wider or "
+                        "taller may be cut off. Only TrueType (.ttf with glyf outlines) is "
+                        "accepted. Use a font whose licence lets you embed it.");
+}
+
 // ------------------------------------------------------------- UI
 static void DrawUI(HWND hwnd) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -265,10 +381,16 @@ static void DrawUI(HWND hwnd) {
             g_app.log("Reading flash report...");
             RadioInfo info = g_app.backend->readRadioInfo(dump);
             auto t = g_app.backend->listTones(dump);
+            FontInfo font = g_app.backend->readFont(dump);
+            std::vector<unsigned char> stockTtf = g_app.backend->stockFont();
             {
                 std::lock_guard<std::mutex> lk(g_app.dataMu);
                 g_app.radio = info;
                 g_app.tones = t;
+                g_app.font = font;
+                g_app.fontPick.clear();
+                if (font.present)
+                    g_app.fontQueue.push_back({ "stock", stockTtf });
                 g_app.picks.clear();
                 g_app.lastOutput.clear();
                 g_app.loaded = true;
@@ -313,8 +435,9 @@ static void DrawUI(HWND hwnd) {
         ImGui::InputTextWithHint("##filter", "name, e.g. DTMF or Alert",
                                  g_app.filter, sizeof(g_app.filter));
         ImGui::SameLine();
-        ImGui::TextDisabled("  %d tones, %d to replace",
-                            (int)g_app.tones.size(), (int)g_app.picks.size());
+        ImGui::TextDisabled("  %d tones, %d to replace%s",
+                            (int)g_app.tones.size(), (int)g_app.picks.size(),
+                            g_app.fontPick.empty() ? "" : ", + font");
 
         // Leave room below for the output row, build button and log.
         float footer = ImGui::GetFrameHeightWithSpacing() * 2 + 32 + 190;
@@ -347,6 +470,14 @@ static void DrawUI(HWND hwnd) {
                     ImGui::EndTabItem();
                 }
             }
+            if (g_app.font.present) {
+                std::string label = std::string("Font") + (g_app.fontPick.empty() ? "" : " *") +
+                                    "###font";
+                if (ImGui::BeginTabItem(label.c_str())) {
+                    drawFontPage(hwnd, busy);
+                    ImGui::EndTabItem();
+                }
+            }
             ImGui::EndTabBar();
         }
         ImGui::EndChild();
@@ -368,7 +499,7 @@ static void DrawUI(HWND hwnd) {
         }
 
         ImGui::Spacing();
-        ImGui::BeginDisabled(busy || g_app.picks.empty());
+        ImGui::BeginDisabled(busy || (g_app.picks.empty() && g_app.fontPick.empty()));
         if (ImGui::Button("Build .s19", ImVec2(200, 32))) {
             std::string dump = g_app.dumpPath;
             std::string outp = g_app.outPath;
@@ -379,12 +510,13 @@ static void DrawUI(HWND hwnd) {
                 rep[t.fileA] = it->second;
                 if (g_app.variants && !t.fileB.empty()) rep[t.fileB] = it->second;
             }
-            runAsync([dump, outp, rep]() {
+            std::string fontPath = g_app.fontPick;
+            runAsync([dump, outp, rep, fontPath]() {
                 std::string out = outp.empty() ? defaultOut() : outp;
                 std::error_code ec;
                 fs::create_directories(fs::path(out).parent_path(), ec);
                 g_app.log("Building -> " + out);
-                std::string r = g_app.backend->ringBuild(dump, rep, out);
+                std::string r = g_app.backend->ringBuild(dump, rep, out, fontPath);
                 g_app.lastOutput = r;
                 g_app.log("\nDONE -> " + r);
             });
@@ -465,6 +597,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         }
         if (done) break;
 
+        loadQueuedFonts();
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();

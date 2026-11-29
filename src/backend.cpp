@@ -425,26 +425,26 @@ void Backend::writeS19(
         {
             uint32_t addr = pt.first + (uint32_t)off;
             unsigned char rec[37];
-            rec[0] = 0x25; // count = 4 addr + 32 data + 1 cksum
+            size_t dataLen = std::min<size_t>(32, part.size() - off);
+            rec[0] = (unsigned char)(5 + dataLen); // address + data + checksum
             rec[1] = (addr >> 24) & 0xff;
             rec[2] = (addr >> 16) & 0xff;
             rec[3] = (addr >> 8) & 0xff;
             rec[4] = addr & 0xff;
-            for (int k = 0; k < 32; ++k)
-                rec[5 + k] = (off + k < part.size()) ? part[off + k] : 0;
+            for (size_t k = 0; k < dataLen; ++k)
+                rec[5 + k] = part[off + k];
             unsigned sum = 0;
-            for (int k = 0; k < 37; ++k)
+            for (size_t k = 0; k < 5 + dataLen; ++k)
                 sum += rec[k];
             unsigned char cks = (unsigned char)(0xFF - (sum & 0xFF));
             s += "S3";
-            // framing (count + address) uppercase, data payload lowercase,
-            // checksum uppercase - matching the stock tool exactly.
+            // Framing and checksum are uppercase; data matches the stock tool.
             for (int k = 0; k < 5; ++k)
             {
                 sprintf(hexd, "%02X", rec[k]);
                 s += hexd;
             }
-            for (int k = 5; k < 37; ++k)
+            for (size_t k = 5; k < 5 + dataLen; ++k)
             {
                 sprintf(hexd, "%02x", rec[k]);
                 s += hexd;
@@ -573,9 +573,180 @@ std::vector<unsigned char> Backend::toneWav(const std::string &file)
     return it == cache_.end() ? std::vector<unsigned char>() : it->second;
 }
 
+// ------------------------------------------------------------------ font
+// The UI font lives in a "B73" resource pack (type 9) at 0x2B000000:
+//   0x00  MPAR header (Media-ID 0x00, total length at +4)
+//   0x20  sum32 of every byte from 0x24 to the end of the partition
+//   0x24  01 'B' '7' '3' | 0x28: 00 type 00 00 | 0x2C: length - 0x20
+//   0x48  number of fonts (1) | 0x4C: TTF length | 0x50: the TTF itself
+static const uint32_t FONT_BASE = 0x2B000000u;
+static const size_t   FONT_OFF = 0x50;
+static const size_t   FONT_MAX = 4u << 20; // refuse anything over 4 MiB
+
+static uint32_t rd32(const std::vector<unsigned char> &d, size_t o)
+{
+    return d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | ((uint32_t)d[o + 3] << 24);
+}
+static void wr32(std::vector<unsigned char> &d, size_t o, uint32_t v)
+{
+    d[o] = v & 0xff; d[o + 1] = (v >> 8) & 0xff; d[o + 2] = (v >> 16) & 0xff; d[o + 3] = (v >> 24) & 0xff;
+}
+static uint32_t be32(const std::vector<unsigned char> &d, size_t o)
+{
+    return ((uint32_t)d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3];
+}
+static uint16_t be16(const std::vector<unsigned char> &d, size_t o)
+{
+    return (uint16_t)((d[o] << 8) | d[o + 1]);
+}
+
+// Validate a TrueType font and read its family / style names.
+static void parseTtf(const std::vector<unsigned char> &f, std::string &family, std::string &style)
+{
+    if (f.size() < 12)
+        throw std::runtime_error("not a font file (too small)");
+    uint32_t magic = be32(f, 0);
+    if (magic == 0x4F54544Fu) // 'OTTO'
+        throw std::runtime_error("this is a CFF/OpenType (.otf) font; the radio uses TrueType "
+                                 "outlines - pick a .ttf with glyf outlines");
+    if (magic == 0x74746366u) // 'ttcf'
+        throw std::runtime_error("font collections (.ttc) are not supported; pick a single .ttf");
+    if (magic == 0x774F4646u || magic == 0x774F4632u) // 'wOFF' / 'wOF2'
+        throw std::runtime_error("web fonts (.woff/.woff2) are not supported; pick a .ttf");
+    if (magic != 0x00010000u && magic != 0x74727565u) // 'true'
+        throw std::runtime_error("not a TrueType font");
+    uint16_t n = be16(f, 4);
+    if (n < 4 || n > 64 || 12 + 16u * n > f.size())
+        throw std::runtime_error("damaged font: bad table directory");
+    std::map<std::string, std::pair<uint32_t, uint32_t>> tables;
+    for (uint16_t i = 0; i < n; ++i)
+    {
+        size_t o = 12 + 16u * i;
+        std::string tag(f.begin() + o, f.begin() + o + 4);
+        uint32_t off = be32(f, o + 8), len = be32(f, o + 12);
+        if ((uint64_t)off + len > f.size())
+            throw std::runtime_error("damaged font: table '" + tag + "' runs past the end");
+        tables[tag] = {off, len};
+    }
+    for (const char *req : {"cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp"})
+        if (!tables.count(req))
+            throw std::runtime_error(std::string("font has no '") + req + "' table");
+
+    auto it = tables.find("name");
+    if (it == tables.end())
+        return;
+    size_t o = it->second.first;
+    if (o + 6 > f.size())
+        return;
+    uint16_t cnt = be16(f, o + 2), so = be16(f, o + 4);
+    for (uint16_t i = 0; i < cnt && o + 6 + 12u * (i + 1) <= f.size(); ++i)
+    {
+        size_t r = o + 6 + 12u * i;
+        uint16_t pid = be16(f, r), nid = be16(f, r + 6), ln = be16(f, r + 8), off = be16(f, r + 10);
+        size_t p = o + so + off;
+        if ((nid != 1 && nid != 2) || p + ln > f.size())
+            continue;
+        std::string s;
+        if (pid == 0 || pid == 3) // UTF-16BE; keep the ASCII part
+            for (size_t k = 0; k + 1 < ln; k += 2) { if (!f[p + k] && f[p + k + 1] >= 0x20 && f[p + k + 1] < 0x7f) s += (char)f[p + k + 1]; }
+        else
+            s.assign(f.begin() + p, f.begin() + p + ln);
+        std::string &dst = nid == 1 ? family : style;
+        if (dst.empty())
+            dst = s;
+    }
+}
+
+std::vector<unsigned char> Backend::readFontPack(const std::string &dumpS19)
+{
+    std::vector<unsigned char> buf = readRegion(dumpS19, FONT_BASE, 0x01000000u);
+    if (buf[2] != 0xf6 || buf[3] != 0x0c || memcmp(&buf[0x24], "\x01" "B73", 4) != 0 || buf[0x29] != 0x09)
+        return {};
+    uint32_t len = rd32(buf, 4);
+    if (len < FONT_OFF || len > buf.size() || rd32(buf, 0x48) != 1 ||
+        FONT_OFF + rd32(buf, 0x4C) > len)
+        return {};
+    buf.resize(len);
+    return buf;
+}
+
+std::vector<unsigned char> Backend::rebuildFontPack(const std::vector<unsigned char> &pack,
+                                                    const std::vector<unsigned char> &ttf)
+{
+    std::vector<unsigned char> out(pack.begin(), pack.begin() + FONT_OFF);
+    out.insert(out.end(), ttf.begin(), ttf.end());
+    while (out.size() % 4) // keep the partition 4-byte aligned like the stock one
+        out.push_back(0);
+    wr32(out, 0x4C, (uint32_t)ttf.size());
+    wr32(out, 0x2C, (uint32_t)(out.size() - 0x20));
+    wr32(out, 0x04, (uint32_t)out.size());
+    uint32_t sum = 0;
+    for (size_t i = 0x24; i < out.size(); ++i)
+        sum += out[i];
+    wr32(out, 0x20, sum);
+    return out;
+}
+
+FontInfo Backend::readFont(const std::string &dumpS19)
+{
+    FontInfo fi;
+    std::vector<unsigned char> pack = readFontPack(dumpS19);
+    std::vector<unsigned char> ttf;
+    if (!pack.empty())
+    {
+        ttf.assign(pack.begin() + FONT_OFF, pack.begin() + FONT_OFF + rd32(pack, 0x4C));
+        try
+        {
+            parseTtf(ttf, fi.family, fi.style);
+            fi.present = true;
+            fi.size = (long)ttf.size();
+        }
+        catch (...)
+        {
+            ttf.clear();
+        }
+    }
+    if (log_)
+        log_(fi.present ? "Read font pack: " + fi.family + " " + fi.style
+                        : std::string("No font pack found at 0x2B000000."));
+    std::lock_guard<std::mutex> lk(cacheMu_);
+    stockFont_ = ttf;
+    return fi;
+}
+
+void Backend::exportFont(const std::string &ttfPath)
+{
+    std::lock_guard<std::mutex> lk(cacheMu_);
+    if (stockFont_.empty())
+        throw std::runtime_error("no font loaded");
+    writeFile(ttfPath, stockFont_.data(), stockFont_.size());
+}
+
+std::vector<unsigned char> Backend::stockFont()
+{
+    std::lock_guard<std::mutex> lk(cacheMu_);
+    return stockFont_;
+}
+
+std::string Backend::checkFont(const std::string &ttfPath, FontInfo *info)
+{
+    std::vector<unsigned char> f = readFile(ttfPath);
+    FontInfo fi;
+    parseTtf(f, fi.family, fi.style);
+    if (f.size() > FONT_MAX)
+        throw std::runtime_error("font is too big (" + std::to_string(f.size() / 1024) +
+                                 " KB; limit " + std::to_string(FONT_MAX / 1024) + " KB)");
+    fi.present = true;
+    fi.size = (long)f.size();
+    if (info)
+        *info = fi;
+    return fi.family;
+}
+
 std::string Backend::ringBuild(const std::string &dumpS19,
                                const std::map<std::string, std::string> &replacements,
-                               const std::string &outS19)
+                               const std::string &outS19,
+                               const std::string &fontPath)
 {
     std::map<std::string, std::vector<unsigned char>> newData;
     int k = 0;
@@ -640,6 +811,16 @@ std::string Backend::ringBuild(const std::string &dumpS19,
             throw std::runtime_error(n + " was not found in this flash report");
         if (log_)
             log_("note: " + n + " not present in this report, skipped");
+    }
+    if (!fontPath.empty())
+    {
+        checkFont(fontPath);
+        std::vector<unsigned char> pack = readFontPack(dumpS19);
+        if (pack.empty())
+            throw std::runtime_error("this report has no font pack at 0x2B000000");
+        if (log_)
+            log_("font: " + fs::path(fontPath).filename().string() + " -> 0x2B000000");
+        out.push_back({ FONT_BASE, rebuildFontPack(pack, readFile(fontPath)) });
     }
     if (out.empty())
         throw std::runtime_error("nothing to write: none of the chosen tones exist in this report");

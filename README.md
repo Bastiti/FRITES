@@ -54,11 +54,17 @@ The one thing it needs at runtime is **ffmpeg**, either on your `PATH` or as an
    (`data` immediately after `fmt `, which the radio requires).
 4. **Replace both version A and B (-1)** (on by default) — `-1` is an alternate
    version (not a louder one) that the radio may play, so both get your audio.
-5. **Build .s19** — writes every changed partition into one `.s19` at the
+5. **Font** tab (radios with a TrueType UI font, e.g. MXP600) — shows the
+   stock font with a live preview, lets you **Export .ttf…** it, and
+   **Choose .ttf…** to replace it. Only TrueType (`glyf` outlines) is accepted,
+   up to 4 MB. FRITES rewrites the font pack at `0x2B000000` and its
+   checksum. Older radios such as the MTP3550 store bitmap fonts in a
+   different format and have no Font tab.
+6. **Build .s19** — writes every changed partition into one `.s19` at the
    **Output .s19** path (default: the app's `output\` folder; **Save as…** to
    put it anywhere).
-6. Flash it. System tones are short in stock form; long replacements are
-   untested on a radio.
+7. Flash it. System tones are short in stock form; long replacements and
+   custom fonts are untested on a radio.
 
 ## How it works
 
